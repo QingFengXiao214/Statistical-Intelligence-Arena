@@ -16,7 +16,8 @@
 
 ## DAG and identification
 
-- **Variables and causal structure.** [TODO: Map observed and latent variables to their roles and available columns. Use `X` for covariates or confounders, with named or indexed variants as needed. Label diagram nodes with the variable and a short meaning such as `A (treatment)` or `X_latent (unobserved confounder)`. Keep disturbances in the equations and state the scenario represented by any diagram.]
+<!-- Required for causal inference domains. -->
+- **Variables and causal structure.** [TODO: Map observed and latent variables to their roles and available columns. Use `X` for covariates or confounders, with named or indexed variants as needed. Use white circular nodes with black borders and short variable IDs inside, such as `A`, `Y` or `X_L`. Put variable meanings and observed or latent status in the accompanying text and equation table. Use black straight arrows and arrange the nodes to reduce crossings. Keep disturbances in the equations and state the scenario represented by any diagram.]
 - **DAG edges.** `[TODO: List comma-separated arrows for the substantive variables, for example A -> M, M -> Y, A -> Y. Use none for an empty graph.]`
 - **Assumptions.** [TODO: State the assumptions that identify the target or explain which assumption the stress test deliberately violates.]
 
@@ -27,6 +28,7 @@
 
 ### Structural equations
 
+<!-- Structural parents: required for causal inference domains. -->
 - **Structural parents.** `[TODO: List parent -> child arrows among substantive variables implied by the equations. Match the DAG edges and describe any scenario-specific changes.]`
 
 [TODO: Write the complete mathematical equations or conditional sampling distributions in draw order. Include deterministic transformations, link functions, disturbances and dependencies. Use $\epsilon$ for disturbances, with subscripts where needed.]

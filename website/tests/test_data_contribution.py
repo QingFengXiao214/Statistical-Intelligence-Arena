@@ -1,4 +1,5 @@
 import base64
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -91,6 +92,24 @@ def causal_preview(dag=MERMAID, equations=None, notation=None):
     )
 
 
+def graphless_case(domain=None, *, keep_dag_section=False):
+    raw = simulated_case_with_math()
+    for field in ("DAG edges", "Structural parents"):
+        raw = raw.replace(f"- **{field}.** `{EDGES}`".encode(), b"")
+    if not keep_dag_section:
+        start = raw.index(b"## DAG and identification")
+        end = raw.index(b"## Variables and data-generating process")
+        raw = raw[:start] + raw[end:]
+    if domain is not None:
+        raw = raw.replace(b"## Research question\n",
+                          f"## Research question\n- **Primary domain.** {domain}\n".encode())
+    return raw
+
+
+def equation_preview(equations=EQUATIONS):
+    return "## Causal design preview\n\n### Structural equations\n\n" + math_blocks(equations)
+
+
 class MetadataCompatibilityTests(unittest.TestCase):
     def test_domain_and_keywords_do_not_add_format_requirements(self):
         for metadata in (
@@ -114,6 +133,115 @@ class MetadataCompatibilityTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             validate_markdown(proposal().replace(b"## Research question\n",
                               b"## Research question\n- **Primary domain.** [TODO: domain]\n"), SIMULATED)
+
+
+class OptionalDAGTests(unittest.TestCase):
+    def test_noncausal_and_unspecified_domains_allow_omitted_dag(self):
+        domains = (
+            "nonparametric_regression", "quantile", "semi_supervised", "missing_data",
+            None, "", "A new research area", "NRI", "`quantile`",
+        )
+        for domain in domains:
+            with self.subTest(domain=domain):
+                raw = graphless_case(domain)
+                validate_markdown(raw, SIMULATED)
+                validate_markdown(raw, SIMULATED, pr_body=equation_preview())
+
+    def test_causal_domains_require_dag_section_and_edges(self):
+        for domain in ("ate", "cate", "mediation", "iv", "proximal", "did", "synthetic_control", "`ATE`"):
+            with self.subTest(domain=domain):
+                with self.assertRaisesRegex(ValidationError, "DAG and identification"):
+                    validate_markdown(graphless_case(domain), SIMULATED)
+                raw = graphless_case(domain, keep_dag_section=True)
+                with self.assertRaisesRegex(ValidationError, "DAG edges"):
+                    validate_markdown(raw, SIMULATED)
+                start = raw.index(b"## DAG and identification")
+                end = raw.index(b"## Variables and data-generating process")
+                with self.assertRaisesRegex(ValidationError, "Fill.*DAG and identification"):
+                    validate_markdown(raw[:start] + b"## DAG and identification\n\n" + raw[end:], SIMULATED)
+
+    def test_causal_domains_require_matching_mermaid_in_preview(self):
+        for domain in ("ate", "cate", "mediation", "iv", "proximal", "did", "synthetic_control"):
+            raw = simulated_case_with_math().replace(
+                b"## Research question\n", f"## Research question\n- **Primary domain.** `{domain}`\n".encode(),
+            )
+            with self.subTest(domain=domain):
+                validate_markdown(raw, SIMULATED)
+                validate_markdown(raw, SIMULATED, pr_body=causal_preview())
+                for preview in (
+                    equation_preview(),
+                    causal_preview().replace(f"```mermaid\n{MERMAID}\n```", "No diagram supplied."),
+                    causal_preview().replace(f"```mermaid\n{MERMAID}\n```", f"<!-- {MERMAID} -->"),
+                    causal_preview().replace("X --> Y", "Y --> X"),
+                ):
+                    with self.subTest(preview=preview), self.assertRaisesRegex(ValidationError, "DAG"):
+                        validate_markdown(raw, SIMULATED, pr_body=preview)
+
+    def test_domain_is_read_only_from_visible_research_question_metadata(self):
+        field = "- **Primary domain.** cate"
+        raw = graphless_case()
+        for inserted in (f"<!-- {field} -->", f"```markdown\n{field}\n```", f"$$\n{field}\n$$"):
+            with self.subTest(inserted=inserted):
+                body = raw.replace(b"## Research question\n", f"## Research question\n{inserted}\n".encode())
+                validate_markdown(body, SIMULATED, pr_body=equation_preview())
+        validate_markdown(raw + f"\n{field}\n".encode(), SIMULATED, pr_body=equation_preview())
+
+    def test_dag_section_can_be_populated_or_empty_without_a_graph(self):
+        raw = graphless_case(keep_dag_section=True)
+        start = raw.index(b"## DAG and identification")
+        end = raw.index(b"## Variables and data-generating process")
+        empty = raw[:start] + b"## DAG and identification\n\n" + raw[end:]
+        for draft in (raw, empty):
+            with self.subTest(draft=draft):
+                validate_markdown(draft, SIMULATED, pr_body=equation_preview())
+
+    def test_preview_can_omit_the_dag_heading_or_contain_an_omission_note(self):
+        for preview in (
+            equation_preview(),
+            equation_preview().replace("### Structural equations", "### DAG\nNo diagram supplied.\n\n### Structural equations"),
+        ):
+            with self.subTest(preview=preview):
+                validate_markdown(graphless_case(), SIMULATED, pr_body=preview)
+
+    def test_edge_lists_do_not_require_a_preview_diagram(self):
+        validate_markdown(simulated_case_with_math(), SIMULATED, pr_body=equation_preview())
+
+    def test_omitting_dag_does_not_relax_equations_or_other_sections(self):
+        raw = graphless_case()
+        for equations in ((), EQUATIONS[:1], (EQUATIONS[0], "Y = M + 2 X + E_Y")):
+            with self.subTest(equations=equations), self.assertRaisesRegex(ValidationError, "Structural equations"):
+                validate_markdown(raw, SIMULATED, pr_body=equation_preview(equations))
+        for draft in (
+            raw.replace(b"### Structural equations", b"### Other equations"),
+            raw.replace(math_blocks(EQUATIONS).encode(), b""),
+            raw.replace(b"## Materials and access\nA short explanation with [a source](https://example.com).",
+                        b"## Materials and access\n"),
+        ):
+            with self.subTest(draft=draft), self.assertRaises(ValidationError):
+                validate_markdown(draft, SIMULATED)
+
+    def test_supplied_preview_dag_still_requires_matching_edge_lists(self):
+        with self.assertRaisesRegex(ValidationError, "declare both"):
+            validate_markdown(graphless_case(), SIMULATED, pr_body=causal_preview())
+        raw = simulated_case_with_math().replace(b"## Research question\n",
+                                                b"## Research question\n- **Primary domain.** missing_data\n")
+        with self.assertRaisesRegex(ValidationError, "DAG must match"):
+            validate_markdown(raw, SIMULATED, pr_body=causal_preview(MERMAID.replace("X --> Y", "Y --> X")))
+
+    def test_duplicate_dag_sections_and_previews_are_rejected(self):
+        raw = graphless_case(keep_dag_section=True)
+        with self.assertRaisesRegex(ValidationError, "headings once"):
+            validate_markdown(raw + b"\n\n## DAG and identification\n", SIMULATED)
+        with self.assertRaisesRegex(ValidationError, "Include one Causal design preview"):
+            validate_markdown(graphless_case(), SIMULATED, pr_body=equation_preview() + "\n\n" + equation_preview())
+
+    def test_equation_only_preview_supports_explicit_notation(self):
+        raw = graphless_case().replace(math_blocks(EQUATIONS).encode(), math_blocks(LEGACY_EQUATIONS).encode())
+        preview = equation_preview(NORMALIZED_EQUATIONS).replace(
+            "### Structural equations",
+            "**Case file notation.** `U_i -> X_i, E_i -> epsilon_i, u -> x`\n\n### Structural equations",
+        )
+        validate_markdown(raw, SIMULATED, pr_body=preview)
 
 
 class MarkdownTests(unittest.TestCase):
@@ -288,16 +416,19 @@ class PreviewTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaisesRegex(ValidationError, r"Causal design preview"):
                 validate_markdown(simulated_case_with_math(), SIMULATED, pr_body=body)
 
-    def test_preview_rejects_wrong_or_hidden_diagram_blocks(self):
+    def test_preview_allows_omitted_or_hidden_diagram_but_rejects_invalid_mermaid(self):
         preview = causal_preview()
         diagram = f"```mermaid\n{MERMAID}\n```"
         for replacement in (
+            "",
             "<!--\n```mermaid\nflowchart LR\nX\n```\n-->",
             diagram.replace("```mermaid", "```text"),
-            diagram.replace("flowchart LR", "sequenceDiagram"),
         ):
-            with self.subTest(diagram=replacement), self.assertRaisesRegex(ValidationError, r"DAG"):
+            with self.subTest(diagram=replacement):
                 validate_markdown(simulated_case_with_math(), SIMULATED, pr_body=preview.replace(diagram, replacement))
+        with self.assertRaisesRegex(ValidationError, "DAG"):
+            validate_markdown(simulated_case_with_math(), SIMULATED,
+                              pr_body=preview.replace("flowchart LR", "sequenceDiagram"))
 
     def test_preview_rejects_hidden_equations(self):
         equations = math_blocks(EQUATIONS)
@@ -373,6 +504,110 @@ class PreviewNotationTests(unittest.TestCase):
         ):
             with self.subTest(diagram=diagram), self.assertRaises(ValidationError):
                 parse_preview_dag(diagram)
+
+
+class PaperDAGStyleTests(unittest.TestCase):
+    @staticmethod
+    def published_graph(path):
+        return re.search(r"```mermaid\n(.*?)\n```", path.read_text(), re.S)[1]
+
+    def setUp(self):
+        self.example = self.published_graph(SITE / "data-submissions/simulated-dgp/EXAMPLE.md")
+        self.template = self.published_graph(SITE.parent / ".github/PULL_REQUEST_TEMPLATE/simulated-dgp.md")
+
+    def test_published_diagrams_preserve_their_causal_edges(self):
+        self.assertEqual(parse_preview_dag(self.example), {("A", "M"), ("M", "Y"), ("A", "Y")})
+        self.assertEqual(parse_preview_dag(self.template), {("X", "A"), ("X", "Y"), ("A", "Y")})
+
+    def test_styled_causal_preview_still_requires_matching_edges(self):
+        case = simulated_case_with_math(edges="X -> A, X -> Y, A -> Y").replace(
+            b"## Research question\n", b"## Research question\n- **Primary domain.** ate\n")
+        validate_markdown(case, SIMULATED, pr_body=causal_preview(self.template))
+        for graph in (self.template.replace("  X --> A\n", ""), self.template + "\n  A --> X"):
+            with self.subTest(graph=graph), self.assertRaisesRegex(ValidationError, "DAG must match"):
+                validate_markdown(case, SIMULATED, pr_body=causal_preview(graph))
+
+    def test_short_circular_labels_work_in_grids_and_flowcharts(self):
+        header = self.template.split("block-beta", 1)[0]
+        style = self.template.split("  classDef", 1)[1]
+        for direction in ("LR", "RL", "TB", "BT", "TD"):
+            graph = header + f'flowchart {direction}\nX_1(("X_1")) --> A((A))\nA --> Y(("Y"))\nclassDef' + style
+            with self.subTest(direction=direction):
+                self.assertEqual(parse_preview_dag(graph), {("X_1", "A"), ("A", "Y")})
+        self.assertEqual(parse_preview_dag(self.template.replace('X(("X"))', 'X((X))')),
+                         parse_preview_dag(self.template))
+
+    def test_circle_labels_do_not_rename_or_hide_variables(self):
+        for graph in (
+            self.template.replace('X(("X"))', 'X(("Z"))'),
+            self.template.replace('X(("X"))', 'X(("X (noise)"))'),
+            self.template.replace('X(("X"))', 'epsilon(("epsilon"))'),
+            'flowchart LR\nX(("Z")) --> Y(("Y"))',
+        ):
+            with self.subTest(graph=graph), self.assertRaises(ValidationError):
+                parse_preview_dag(graph)
+
+    def test_theme_and_style_values_do_not_gate_the_preview(self):
+        variants = (
+            self.template.replace("theme: base", "theme: forest"),
+            self.template.replace("'#ffffff'", "'#FFFFFF'"),
+            self.template.replace("'#000000'", "'navy'"),
+            self.template.replace("'24px'", "'36px'"),
+            self.template.replace("'Times New Roman, Times, serif'", "'Arial, sans-serif'"),
+            self.template.replace('curve: linear', 'curve: basis'),
+            self.template.replace('padding: 16', 'padding: 120'),
+            self.template.replace('stroke-width:2px', 'stroke-width:2.0px'),
+            self.template.replace('fill: none !important;', 'fill:none !important;'),
+            self.template.replace('scale(0.8)', 'scale(0.7)'),
+            self.template + '\nstyle X fill:lightblue,stroke:navy,stroke-width:3px',
+            self.template + '\nclassDef latent fill:white,stroke:black\nclass X latent',
+            self.template + '\nlinkStyle default stroke:navy,stroke-width:2px',
+            'block-beta' + self.template.split('block-beta', 1)[1].split('  classDef')[0],
+        )
+        case = simulated_case_with_math(edges="X -> A, X -> Y, A -> Y")
+        for graph in variants:
+            with self.subTest(graph=graph):
+                validate_markdown(case, SIMULATED, pr_body=causal_preview(graph))
+
+    def test_equivalent_spacing_comments_and_semicolons_are_accepted(self):
+        variants = (
+            '\n'.join('  ' + line if line.startswith('  ') else line for line in self.template.splitlines()),
+            self.template.replace('theme: base', 'theme: base # theme choice'),
+            self.template.replace('  X --> A', '  X --> A;'),
+            self.template.replace(' --> ', '-->'),
+            self.template.replace('block-beta', '%% diagram\nblock-beta'),
+            self.template.replace('  X --> A', '  X --> A %% treatment assignment'),
+            self.template.replace('X(("X"))', 'X(( X ))'),
+            self.template.replace('X(("X"))', 'X(("X")):::latent') + '\nclassDef latent fill:white',
+            self.template.replace('block-beta', 'block-beta;'),
+        )
+        for graph in variants:
+            with self.subTest(graph=graph):
+                self.assertEqual(parse_preview_dag(graph), {("X", "A"), ("X", "Y"), ("A", "Y")})
+        graph = '%%{init: {"theme": "neutral"}}%%\nflowchart LR; X(("X")) --> A((A)); A --> Y((Y)); X --> Y;'
+        self.assertEqual(parse_preview_dag(graph), {("X", "A"), ("A", "Y"), ("X", "Y")})
+
+    def test_styles_do_not_bypass_edge_comparison(self):
+        case = simulated_case_with_math(edges="X -> A, X -> Y, A -> Y")
+        for graph in (
+            self.template + '\nstyle X fill:red; Y --> X',
+            self.template + '\nclassDef highlight fill:red; A --> X',
+            self.template.replace('  X --> A', '  style X fill:red'),
+        ):
+            with self.subTest(graph=graph), self.assertRaisesRegex(ValidationError, "DAG must match"):
+                validate_markdown(case, SIMULATED, pr_body=causal_preview(graph))
+
+    def test_unsupported_graph_syntax_and_incomplete_grid_still_fail(self):
+        for graph in (
+            self.template.replace('\n---\nblock-beta', '\nblock-beta'),
+            self.template.replace('  space:5', '  space:4'),
+            self.template.replace('  space:5', '  space:6'),
+            self.template.replace('  X --> A', '  Q --> A'),
+            self.template + '\nA --> X --> Y',
+            self.template + '\nX -.-> Y',
+        ):
+            with self.subTest(graph=graph), self.assertRaises(ValidationError):
+                parse_preview_dag(graph)
 
 
 class PRPathTests(unittest.TestCase):
@@ -489,6 +724,31 @@ class GitHubAdapterTests(unittest.TestCase):
     def test_real_data_pr_passes_without_preview_when_preview_enforcement_is_enabled(self):
         path = "website/" + PATH.replace(SIMULATED, REAL)
         self.set_case(RESEARCH_REPO, path, proposal(REAL))
+        self.assertTrue(check_pull_request(
+            self.event, self.endpoints.__getitem__, path_prefix="website/", require_preview=True,
+        ))
+
+    def test_pr_precheck_accepts_no_dag_without_domain_and_still_checks_equations(self):
+        self.set_case(RESEARCH_REPO, "website/" + PATH, graphless_case())
+        live_pr = self.endpoints[f"repos/{RESEARCH_REPO}/pulls/10"]
+        live_pr["body"] = equation_preview()
+        self.assertTrue(check_pull_request(
+            self.event, self.endpoints.__getitem__, path_prefix="website/", require_preview=True,
+        ))
+        live_pr["body"] = equation_preview(EQUATIONS[:1])
+        with self.assertRaisesRegex(ValidationError, "Structural equations"):
+            check_pull_request(self.event, self.endpoints.__getitem__, path_prefix="website/", require_preview=True)
+
+    def test_pr_precheck_requires_dag_for_declared_causal_domain(self):
+        raw = simulated_case_with_math().replace(
+            b"## Research question\n", b"## Research question\n- **Primary domain.** `cate`\n",
+        )
+        self.set_case(RESEARCH_REPO, "website/" + PATH, raw)
+        live_pr = self.endpoints[f"repos/{RESEARCH_REPO}/pulls/10"]
+        live_pr["body"] = equation_preview()
+        with self.assertRaisesRegex(ValidationError, "DAG"):
+            check_pull_request(self.event, self.endpoints.__getitem__, path_prefix="website/", require_preview=True)
+        live_pr["body"] = causal_preview()
         self.assertTrue(check_pull_request(
             self.event, self.endpoints.__getitem__, path_prefix="website/", require_preview=True,
         ))
